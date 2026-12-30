@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# atk-managed: commit-msg 3ef549b9
+# atk-managed: commit-msg 5c701dc6
 # Regola del workspace: nessun riferimento ad assistenti o modelli automatici nei messaggi di commit (vedi AGENTS.md).
 # Installato da `atk scaffold --hooks`, che imposta anche `git config core.hooksPath .githooks` (locale a ogni clone; lo controlla `atk doctor`).
 
@@ -127,7 +127,7 @@ if [[ -f ".agent/STATE.md" ]] \
       inputs+=("n=-$bases" "$merge_work/b$bases")
     done
     : > "$merge_work/headings"
-    awk -v parents="$count" -v bases="$bases" -v headings="$merge_work/headings" '
+    awk -v parents="$count" -v bases="$bases" -v headings="$merge_work/headings" -v work="$merge_work" '
       function key(h) { if (match(h, /.*id: /)) return substr(h, RLENGTH + 1); return substr(h, 20) }
       function ident(h) { return match(h, /.*id: /) ? substr(h, RLENGTH + 1) : "" }
       function body(x) { return index(x, "\n") ? substr(x, index(x, "\n")) : "" }
@@ -153,6 +153,64 @@ if [[ -f ".agent/STATE.md" ]] \
         return 0
       }
       function together(x, y,   p) { for (p = 1; p <= parents; p++) if (((p, x) in in_parent) && ((p, y) in in_parent)) return 1; return 0 }
+      function has_base(x,   k) { for (k = 1; k <= bases; k++) if ((k, x) in in_base) return 1; return 0 }
+      function save(file, text) { printf "%s\n", text > file; close(file) }
+      # Unione a tre vie senza conflitti delle versioni di una voce (o del preambolo): il testo, oppure "" se non si fa.
+      function merged(origin, v, nv,   i, line, out, ours, was, theirs) {
+        ours = work "/ours"; was = work "/was"; theirs = work "/theirs"
+        save(was, origin)
+        out = v[1]
+        for (i = 2; i <= nv; i++) {
+          save(ours, out); save(theirs, v[i])
+          if (system("git merge-file -q -p \"" ours "\" \"" was "\" \"" theirs "\" > \"" work "/merged\" 2>/dev/null") != 0) return ""
+          out = ""
+          while ((getline line < (work "/merged")) > 0) out = out line "\n"
+          close(work "/merged")
+          sub(/\n+$/, "", out)
+        }
+        return out
+      }
+      # Le voci tolte che finiscono sullo stesso blocco del risultato. Se sono le versioni di una sola voce (una nella base comune,
+      # le altre ritoccate dai genitori, mai insieme nello stesso file) il «prima» è uno solo, altrimenti il diff vedrebbe heading
+      # spariti. Se il risultato è proprio l unione senza conflitti delle correzioni, è già controllata: resta ereditata.
+      function place(j,   n, i, k, x, origin, ohead, seen, v, nv) {
+        n = count_at[j]
+        for (i = 1; i <= n; i++) {
+          x = at_block[j, i]
+          if (has_base(x)) { seen++; origin = x; ohead = at_head[j, i] }
+          else v[++nv] = x
+        }
+        for (i = 1; i <= n && seen == 1; i++) {
+          # Ogni versione sta al posto di quella della base (senza id, l ora corretta si riconosce dal corpo invariato).
+          if (at_block[j, i] != origin && !replaces(at_block[j, i], at_head[j, i], origin, ohead)) seen = 0
+          for (k = i + 1; k <= n && seen == 1; k++) if (together(at_block[j, i], at_block[j, k])) seen = 0
+        }
+        if (seen != 1 || nv == 0) { for (i = 1; i <= n; i++) instead[j] = instead[j] at_block[j, i] "\n\n"; return }
+        if (nv > 1 && merged(origin, v, nv) == block[j]) { old[block[j]] = 1; left[block[j]]++; delete edited[j]; return }
+        instead[j] = v[1] "\n\n"
+      }
+      # Una voce (o il preambolo) della base ritoccata in modo diverso da più genitori: il risultato le tiene tutte solo se è la loro
+      # unione senza conflitti. Altrimenti una correzione può essersi persa, anche senza righe tolte dalla versione tenuta: si segnala.
+      function diverged(   i, k, p, x, r, nv, v, m) {
+        for (i = 1; i <= cands; i++) {
+          x = cblock[i]
+          if (!has_base(x)) continue
+          nv = 0
+          split("", v); split("", taken)
+          for (p = 1; p <= parents; p++) {
+            if ((p, x) in in_parent) continue
+            for (k = 1; k <= cands; k++) {
+              r = cblock[k]
+              if (!((p, r) in in_parent) || (r in taken) || has_base(r) || together(x, r) || !replaces(r, chead[k], x, chead[i])) continue
+              taken[r] = 1; v[++nv] = r
+            }
+          }
+          if (nv < 2) continue
+          m = merged(x, v, nv)
+          if (m == "" || !(m in present)) return 1
+        }
+        return 0
+      }
       function flush() {
         sub(/\n+$/, "", b)
         if (b != "") {
@@ -167,6 +225,7 @@ if [[ -f ".agent/STATE.md" ]] \
       { b = b $0 "\n" }
       END {
         flush()
+        if (diverged()) print 1 > (work "/diverged")
         for (i = 1; i <= cands; i++) {
           x = cblock[i]; hx = chead[i]
           if ((x in present) || admitted(x, hx)) continue
@@ -179,8 +238,10 @@ if [[ -f ".agent/STATE.md" ]] \
           for (j = 1; j <= total && !at; j++) if (head[j] != "" && key(head[j]) == key(hx) && !(block[j] in old)) at = j
           # Una voce ereditata ritoccata senza cambiare heading non è nuova: la controlla la regola della Rettifica.
           if (at && (x in old) && head[at] == hx && !(block[at] in old)) edited[at] = 1
-          if (at) instead[at] = instead[at] x "\n\n"; else dropped = dropped x "\n\n"
+          if (at) { i_at = ++count_at[at]; at_block[at, i_at] = x; at_head[at, i_at] = hx }
+          else dropped = dropped x "\n\n"
         }
+        for (j = 1; j <= total; j++) if (j in count_at) place(j)
         for (j = 1; j <= total; j++) {
           if (j in instead) printf "%s", instead[j]
           else if (block[j] in old) printf "%s\n\n", block[j]
@@ -239,6 +300,50 @@ if [[ -f ".agent/STATE.md" ]] \
   # scrive `- Voci spostate in: <file>` e la copia identica è già pubblicata (upstream) in quel file di un altro repository.
   # Vale per l'intero commit: ogni voce di prima che manca o è cambiata deve avere la sua copia; spostare e correggere sono due commit.
   moved=""
+  same=""
+  # Remoti di un repository, scritti in una forma sola (host/percorso, o cartella reale per quelli locali).
+  remotes() {  # <radice> <comando git di quel repository...>
+    local top="$1" url
+    shift
+    "$@" config --get-regexp '^remote\..*\.url$' 2>/dev/null | cut -d' ' -f2- | while IFS= read -r url; do
+      url="${url#file://}"
+      if [[ "$url" == *://* ]]; then
+        url="${url#*://}"
+        url="${url#*@}"
+      elif [[ "$url" =~ ^([^/@]+@)?([^/:]+):(.*)$ ]]; then
+        url="${BASH_REMATCH[2]}/${BASH_REMATCH[3]#/}"
+      else
+        url="$(cd "$top" && cd "$url" 2>/dev/null && pwd -P || printf '%s' "$url")"
+      fi
+      url="${url%/}"
+      printf '%s\n' "${url%.git}" | tr '[:upper:]' '[:lower:]'
+    done
+  }
+  # La destinazione è questo stesso repository (worktree, clone anche superficiale, stesso remoto)? Il suo upstream avrebbe già
+  # tutte le voci e il confronto lascerebbe cancellarle. Un clone con un altro remoto lo ferma `inherited`.
+  same_repository() {  # usa other() e $top della destinazione
+    local here mine theirs
+    here="$(git rev-parse --show-toplevel)"
+    mine="$(cd "$(git rev-parse --git-common-dir)" && pwd -P)"
+    theirs="$(cd "$dest_dir" && cd "$(other rev-parse --git-common-dir)" && pwd -P)"
+    [[ "$mine" == "$theirs" ]] && return 0
+    mine="$(remotes "$here" git; (cd "$here" && pwd -P) | tr '[:upper:]' '[:lower:]')"
+    theirs="$(remotes "$top" other)"
+    [[ -n "$theirs" ]] && grep -qxF -f <(printf '%s\n' "$theirs") <<< "$mine"
+  }
+  # Il registro com'era nei commit che la destinazione ha in comune con questo repository (gli ultimi di ogni linea): quelle voci
+  # stanno di là per la storia, non perché qualcuno le abbia spostate. Un repository derivato riceve così solo le voci scritte dopo.
+  inherited() {  # usa other()
+    local tip
+    printf '## copie\n'
+    for tip in $(awk 'NR == FNR { ours[$1] = 1; next }
+                      $1 in ours { shared[$1] = 1; for (i = 2; i <= NF; i++) covered[$i] = 1 }
+                      END { for (c in shared) if (!(c in covered)) print c }' \
+                   <(git rev-list HEAD 2>/dev/null) <(other rev-list --parents '@{upstream}' 2>/dev/null)); do
+      git show "$tip:.agent/STATE.md" 2>/dev/null || true
+      printf '\n## copie\n'
+    done
+  }
   work="$(mktemp -d)"
   if [[ -n "$merge_work" ]]; then cp "$merge_work/old" "$work/old"; else git show HEAD:.agent/STATE.md > "$work/old" 2>/dev/null || : > "$work/old"; fi
   git show :.agent/STATE.md > "$work/new" 2>/dev/null || : > "$work/new"
@@ -247,10 +352,22 @@ if [[ -f ".agent/STATE.md" ]] \
     [[ -z "$dest" ]] && continue
     moved=1
     # Dentro un hook git esporta GIT_DIR e GIT_INDEX_FILE: senza toglierli si leggerebbe questo repository, non la destinazione.
-    other() { env -u GIT_DIR -u GIT_INDEX_FILE -u GIT_WORK_TREE -u GIT_PREFIX -u GIT_COMMON_DIR git -C "$(dirname "$dest")" "$@"; }
+    dest_dir="$(cd "$(dirname "$dest")" 2>/dev/null && pwd -P || dirname "$dest")"  # assoluta: serve anche dopo un cd
+    other() { env -u GIT_DIR -u GIT_INDEX_FILE -u GIT_WORK_TREE -u GIT_PREFIX -u GIT_COMMON_DIR git -C "$dest_dir" "$@"; }
     top="$(other rev-parse --show-toplevel 2>/dev/null || true)"
-    if [[ -n "$top" && "$top" != "$(git rev-parse --show-toplevel)" ]]; then
-      { other show "@{upstream}:./$(basename "$dest")" 2>/dev/null || true; printf '\n## copie\n'; } >> "$work/copies"
+    if [[ -n "$top" ]] && same_repository; then
+      same+="  $dest"$'\n'
+    elif [[ -n "$top" ]]; then
+      inherited > "$work/inherited"
+      { other show "@{upstream}:./$(basename "$dest")" 2>/dev/null || true; printf '\n'; } > "$work/dest"
+      awk '
+        function close_block() { sub(/\n+$/, "", b); if (b != "") { if (f == 1) seen[b] = 1; else if (!(b in seen)) printf "%s\n\n", b }; b = "" }
+        FNR == 1 { close_block(); f++ }
+        /^## / { close_block() }
+        { b = b $0 "\n" }
+        END { close_block() }
+      ' "$work/inherited" "$work/dest" >> "$work/copies"
+      printf '## copie\n' >> "$work/copies"
     fi
   done <<< "$(awk '
     FNR == 1 { n++ }
@@ -258,6 +375,12 @@ if [[ -f ".agent/STATE.md" ]] \
     /^## / { fresh = !($0 in old) }
     fresh && sub(/^- Voci spostate in:[ \t]*/, "") { gsub(/`/, ""); sub(/[ \t]+$/, ""); print }
   ' "$work/old" "$work/new")"
+  diverged=""
+  [[ -n "$merge_work" && -f "$merge_work/diverged" ]] && diverged=1
+  if [[ -n "$moved" && -n "$diverged" ]]; then
+    echo "[commit-msg] Commit rifiutato: l'unione ha correzioni diverse della stessa voce e insieme uno spostamento; sono due commit." >&2
+    exit 1
+  fi
   if [[ -n "$moved" ]]; then
     lost="$(awk '
       function close_block() { sub(/\n+$/, "", b); if (b != "") { if (n < 3) kept[b] = 1; else if (!(b in kept)) print "  " h }; b = "" }
@@ -268,8 +391,12 @@ if [[ -f ".agent/STATE.md" ]] \
     ' "$work/new" "$work/copies" "$work/old")"
     rm -rf "$work"
     if [[ -n "$lost" ]]; then
-      echo "[commit-msg] Commit rifiutato: spostamento di voci di .agent/STATE.md senza una copia identica già pubblicata nella destinazione (o voce modificata nello stesso commit):" >&2
+      echo "[commit-msg] Commit rifiutato: spostamento di voci di .agent/STATE.md senza una copia identica già pubblicata nella destinazione (o voce modificata nello stesso commit; le voci già nella storia in comune con la destinazione non contano):" >&2
       printf '%s\n' "$lost" >&2
+      if [[ -n "$same" ]]; then
+        echo "[commit-msg] Queste destinazioni sono lo stesso repository (worktree, clone, stesso remoto) e non valgono:" >&2
+        printf '%s' "$same" >&2
+      fi
       exit 1
     fi
     state_diff=""  # ogni riga tolta è verificata sopra: le regole su cancellazione e Rettifica non servono
@@ -278,7 +405,7 @@ if [[ -f ".agent/STATE.md" ]] \
 
   added_all="$(grep -E '^\+' <<< "$state_diff" | sed 's/^+//' | grep -vE '^[[:space:]]*$' || true)"
   removed_eff="$(grep -E '^-' <<< "$state_diff" | sed 's/^-//' | grep -vE '^[[:space:]]*$' | grep -vxFf <(printf '%s\n' "$added_all") || true)"
-  if [[ -n "$removed_eff" ]]; then
+  if [[ -n "$removed_eff" || -n "$diverged" ]]; then
     entry_key() { if [[ "$1" == *"id: "* ]]; then printf '%s' "${1##*id: }"; else printf '%s' "${1:19}"; fi; }
     added_keys=""
     while IFS= read -r l; do
@@ -308,6 +435,10 @@ if [[ -f ".agent/STATE.md" ]] \
           if [[ -n "$new_entry" && "$l" == *[Rr]ettifica* ]]; then rettifica_ok=1; fi ;;
       esac
     done <<< "$state_diff"
+    if [[ -z "$rettifica_ok" && -n "$diverged" ]]; then
+      echo "[commit-msg] Commit rifiutato: i due rami hanno corretto in modo diverso la stessa voce di .agent/STATE.md e il risultato dell'unione non è la somma delle correzioni. Controllare che nessuna si perda e aggiungere una voce nuova di Rettifica (la parola «Rettifica», con cosa è stato tenuto o corretto)." >&2
+      exit 1
+    fi
     if [[ -z "$rettifica_ok" ]]; then
       echo "[commit-msg] Commit rifiutato: il commit modifica il testo di una voce esistente di .agent/STATE.md senza aggiungere una voce nuova di Rettifica (la parola «Rettifica» nel testo, con cosa è stato corretto, da quale valore a quale)." >&2
       exit 1
@@ -351,7 +482,8 @@ if [[ -f ".agent/STATE.md" ]] \
   else
     diario_status=0
     diario_out="$(atk context diario-check --staged --root "$PWD" 2>&1)" || diario_status=$?
-    if [[ "$diario_status" -eq 1 ]]; then
+    # Anche un traceback di un atk rotto esce con 1: non è una voce senza scheda.
+    if [[ "$diario_status" -eq 1 ]] && ! grep -q '^Traceback (most recent call last):' <<< "$diario_out"; then
       echo "[commit-msg] Commit rifiutato: una voce nuova di .agent/STATE.md ha un prossimo passo senza scheda." >&2
       printf '%s\n' "$diario_out" >&2
       exit 1
